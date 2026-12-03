@@ -128,3 +128,177 @@ So each view's uncertainty is a long, thin ellipse pointing at the camera. The s
 - **Covers along the driving line** get little help from bearings. Their position along the road comes mostly from the nearest view's distance.
 - **Covers seen once** keep the single-view estimate, with lower confidence.
 - **Across drives or years,** don't chain predictions. Match finished per-drive covers in world coordinates (the KD-tree in module 4), then merge them.
+
+## User
+
+Show me the math of the loop
+
+## Assistant
+
+All math is in a local flat frame in meters, which is accurate enough over the ~100 m a track spans. Angles are in radians.
+
+### 0. Frame and notation
+
+```
+Local frame (east, north) around a reference point (lat0, lng0):
+    E = R_earth * cos(lat0) * (lng - lng0)
+    N = R_earth * (lat - lat0)                 R_earth ≈ 6 371 000 m
+
+x   = (E, N)         cover position (the unknown)
+c_i = (E_i, N_i)     camera position of panorama i (from its metadata)
+psi_i                heading of panorama i, clockwise from north
+h                    camera height above the road (≈ 2.5 m, assumption)
+```
+
+### 1. Pixel to measurement
+
+For an image W x H that covers 360° horizontally and 90° vertically (the samples):
+
+```
+alpha = 2*pi * (u - u0) / W            horizontal angle from the heading column u0
+theta = psi_i + alpha                  bearing, clockwise from north
+beta  = (pi/2) * (v - H/2) / H         angle below the horizon (positive = down)
+
+z_i = [theta, beta]                    measurement of view i
+R_i = diag(s_theta^2, s_beta^2)        its noise (detector pixel error + heading/tilt error)
+```
+
+`u0` is the open question from 1.3 (does `heading` map to the center or the left edge). A wrong `u0` is a constant bias on every theta in the drive, so it doesn't average out.
+
+### 2. Measurement model
+
+What camera i should see if the cover is at x:
+
+```
+d = x - c_i = (dE, dN),   r = |d|
+
+theta_i(x) = atan2(dE, dN)             bearing
+beta_i(x)  = atan(h / r)               angle below the horizon
+```
+
+Jacobian (needed for prediction and update):
+
+```
+d theta / d x = [  dN, -dE ] / r^2
+d beta  / d x = -h / (r^2 + h^2) * [ dE, dN ] / r
+
+H_i = [ d theta/d x ;
+        d beta /d x ]                  2 x 2 matrix
+```
+
+### 3. Start: single-view estimate
+
+Invert the model for the first view:
+
+```
+r0 = h / tan(beta)
+x0 = c_1 + r0 * [ sin(theta), cos(theta) ]
+```
+
+Its uncertainty is the measurement noise pushed through that inversion:
+
+```
+G  = [ d x0/d theta , d x0/d beta ]
+   = [ r0*[cos theta, -sin theta]^T ,  -(r0^2 + h^2)/h * [sin theta, cos theta]^T ]
+
+P0 = G R_1 G^T + Sigma_c               Sigma_c = camera position (GPS) covariance
+```
+
+This is the long, thin ellipse. With h = 2.5 m and 0.5° of error on each angle:
+
+| r | along the line of sight, (r² + h²)/h · σβ | across, r · σθ |
+| --- | --- | --- |
+| 10 m | 0.37 m | 0.09 m |
+| 20 m | 1.42 m | 0.17 m |
+| 30 m | 3.16 m (exact: 3.53 m) | 0.26 m |
+
+The along error grows like r², and the across error like r. Far away the linear model underestimates the error, and the error is one-sided (too far, never too close). That's one more reason to give far views low weight.
+
+### 4. Predict into the next panorama j
+
+The cover is static, so the state does not change: no motion step (F = I, Q = 0, or a small Q to absorb pose error). Only the measurement is predicted:
+
+```
+z_hat = [ theta_j(x_hat), beta_j(x_hat) ]
+H     = H_j evaluated at x_hat
+S     = H P H^T + R_j                  predicted range of the measurement
+```
+
+### 5. Match (gate + assign)
+
+For every detection k in panorama j:
+
+```
+y_k  = z_k - z_hat                     innovation (wrap the theta part to [-pi, pi))
+d2_k = y_k^T S^-1 y_k                  Mahalanobis distance squared
+
+accept if d2_k < 9.21                  chi-square, 2 degrees of freedom, 99 %
+```
+
+With several open tracks and several detections, build a cost matrix of d2 (gated pairs only) and solve it with the Hungarian algorithm (`scipy.optimize.linear_sum_assignment`). A detection that matches no track starts a new track at step 3.
+
+### 6. Update
+
+The standard Kalman (EKF) update:
+
+```
+K     = P H^T S^-1
+x_hat = x_hat + K y
+P     = (I - K H) P
+```
+
+For a static cover this is one Gauss-Newton step of least squares over all views so far. In information form it shows what each view adds:
+
+```
+P^-1  =  P0^-1  +  sum_i  H_i^T R_i^-1 H_i
+```
+
+- Bearing information is about 1 / (r² σθ²), pointing across the line of sight.
+- Distance information is about h² / (r⁴ σβ²), pointing along it.
+
+So distance information falls off like 1/r⁴. A view at 5 m is worth about 16 times a view at 10 m for distance. That's the math behind "near views dominate".
+
+**Driving-line case:** if all cameras are on a straight line through x, every bearing gradient [dN, -dE]/r² is perpendicular to that line. The bearings then add no information along the line, and only the beta terms do.
+
+### 7. Not found
+
+```
+if no detection passes the gate in panorama j:
+    misses += 1
+    optional: run the detector again on the predicted area with a lower threshold
+    if misses > 2: close the track
+```
+
+P is unchanged on a miss: no information came in.
+
+### 8. Final solve
+
+Once the track is closed, solve over all n views together with a robust loss:
+
+```
+x* = argmin_x  sum_i  rho( y_i(x)^T R_i^-1 y_i(x) )        y_i(x) = z_i - h_i(x)
+```
+
+`rho` is Huber, so a wrongly matched view has limited pull. Solve with iteratively reweighted Gauss-Newton, starting from the loop's x_hat:
+
+```
+x <- x + ( sum_i w_i H_i^T R_i^-1 H_i )^-1  sum_i w_i H_i^T R_i^-1 y_i
+```
+
+In practice: `scipy.optimize.least_squares(..., loss="huber")`. The reported uncertainty is:
+
+```
+P* = ( sum_i H_i^T R_i^-1 H_i )^-1     (+ the drive-shared error, see below)
+```
+
+Convert x* back to lat/lng with the inverse of step 0.
+
+### 9. The accuracy floor
+
+The sum above assumes the views have independent errors. Errors shared by the whole drive (GPS offset, heading bias, wrong `u0`, wrong h) are the same in every view, so they don't shrink with n. Add them once at the end:
+
+```
+P_reported = P* + J_b Sigma_b J_b^T
+```
+
+Here `b` is the shared bias vector (camera offset, heading bias, height error), `Sigma_b` is its covariance, and `J_b` is how x* moves when b changes. P_reported feeds the cover's confidence score.
