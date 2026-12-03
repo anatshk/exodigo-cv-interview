@@ -52,3 +52,46 @@ Smoothing the camera path, not the covers. Running an RTS smoother along one dri
 > Triangulation: a batch weighted least squares over all views of a cover, using both bearing and elevation angle, with a robust loss. A Kalman filter is not used: the cover is static and all views are available offline, so the filter would give the same result as the batch solve, with less ability to reject outliers. We borrow its predict-and-gate idea for matching: the single-view estimate predicts where the cover should appear in the next panorama.
 
 Want me to add this to WRITEUP.md (1.3 and the module 4 row) and add the along-the-road weakness to section 5?
+
+## User
+
+No, don't update. You say the objects are static, but let's consider a single drive at a single time - the same cover appears in consecutive images, it is static but the camera moves. Does this change your answer or does the background change interfere?
+
+## Assistant
+
+It doesn't change the conclusion, but it sharpens where the filter idea fits. Background change matters only if you match by appearance, and we don't need to.
+
+### Camera moving, cover static
+
+What counts as "static" depends on the frame you pick:
+
+- **World frame (lat/lng or local meters):** the cover is fixed. Camera motion goes into the measurement model: each panorama has its own known pose (lat/lng, heading). The state never changes, so the Kalman filter is again just recursive least squares. Within one drive, it gives the same answer as solving all views at once.
+- **Camera frame:** now the cover does move, but by exactly the car's motion between panoramas, and we know that from the poses. In Kalman terms, the ego-motion is a known control input, not uncertainty. Predicting with it is the same geometric projection I described for gating.
+
+So within one drive, a Kalman filter is fine but adds nothing over the batch solve. The predict step with ego-motion is the useful part, and we already use it. The noise that matters is the pose error (GPS, heading), not cover motion.
+
+### Where a single drive does help
+
+- **Known order.** If the drive's panorama order is known (same date, chained by distance), matching becomes sequential: A to B, B to C. Each step uses a short baseline and a tight prediction. That is the real tracking setting, and it fits the predict-and-gate idea well.
+- **Missed detections.** A prediction says where the cover should be in the next panorama. If the detector misses it there, you can look again in that small area with a lower threshold. This is how trackers bridge gaps.
+- **Online processing.** If you want to stream a long drive without holding it all in memory, a recursive filter per cover is a valid way to do it, with the same result as batch. That's an engineering choice, not an accuracy gain.
+- **Correlated pose error.** Consecutive panoramas in one drive share most of their GPS error, so their relative positions are more accurate than their absolute ones. Triangulating within one drive benefits from that. Smoothing the camera path along the drive is the one place a Kalman (RTS) smoother really fits, and it filters the camera, not the cover.
+
+### Why a video-style tracker still fails
+
+SORT-like trackers predict in pixel space with a constant-velocity model. That works at 30 fps, where objects move a few pixels per frame. With 10 to 20 m between panoramas, a cover jumps across the image: from a thin ellipse near the horizon, to almost under the car, to behind it. A pixel-space motion model breaks down. A ground-plane geometric prediction does not.
+
+### Does background change interfere?
+
+Only for appearance-based matching:
+
+- **Viewpoint:** the same cover is a thin ellipse at 20 m and nearly round at 5 m. Raw image features won't match well.
+- **Under the car:** directly below the camera, the cover may be hidden by the car or blurred.
+- **Occlusion:** passing or parked cars can hide a cover in one panorama and not the next.
+- **Background:** road texture and markings around the cover change shape with perspective in the raw panorama.
+
+Geometry-based matching ignores all of this. It only uses where the detection is, not what it looks like. If you want an appearance check as a tie-breaker, do it in the IPM (top-down) view: there, the cover and the road patch around it look about the same from consecutive panoramas, because perspective is removed. Within one drive, lighting and season are also the same, so this check is far more reliable than across years.
+
+### Bottom line
+
+A moving camera doesn't make the Kalman filter more useful for the cover. Ego-motion is known, and handling it is just the prediction step. A single drive does make sequential predict-and-gate matching the natural design, with an optional appearance check in the IPM view. If you want a Kalman filter anywhere, put it on the camera path within a drive.
