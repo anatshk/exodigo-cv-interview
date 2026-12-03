@@ -19,15 +19,15 @@ layer that can be compared with sensor-based estimations (US only).
 
 ![System pipeline](docs/figures/system_pipeline.svg)
 
-| # | Module | Input | Output |
-|---|---|---|---|
-| 1 | Preprocessing | Image path, IPM parameters (optional) | Road ROI tiles, each with its source (image, position) |
-| 2 | Detector | Batches of tiles (mixed across images for speed) | Boxes + confidence, in tile coordinates |
-| 3 | Pixel to lat/lng | Detections, tile-to-image map, metadata | Lat/lng per detection + confidence |
-| 4 | Deduplication + triangulation | Lat/lng list, known objects database | Same list, one entry per physical cover, location refined from all its views |
-| 5 | Confidence reviewer | Deduplicated list, known objects database | Same list + line and years-seen scores |
-| 6 | Classifier | IPM crop per detection | Same list + type label (or "unknown") |
-| 7 | Output | Full list | GIS layer / map overlay, final confidence |
+| #   | Module                        | Input                                                                                     | Output                                                                       |
+| --- | ----------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 1   | Preprocessing                 | Image path, IPM parameters (optional)                                                     | Road ROI tiles, each with its source (image, position)                       |
+| 2   | Detector                      | Batches of tiles (mixed across images for speed)                                          | Boxes + confidence, in tile coordinates                                      |
+| 3   | Pixel to lat/lng              | Detections, tile-to-image map, metadata                                                   | Lat/lng per detection + confidence                                           |
+| 4   | Deduplication + triangulation | Lat/lng list, known objects database                                                      | Same list, one entry per physical cover, location refined from all its views |
+| 5   | Confidence reviewer           | Deduplicated list, known objects database, object on straight lines get higher confidence | Same list + line and years-seen scores                                       |
+| 6   | Classifier                    | IPM crop per detection                                                                    | Same list + type label (or "unknown")                                        |
+| 7   | Output                        | Full list                                                                                 | GIS layer / map overlay, final confidence                                    |
 
 ### 1.1 Preprocessing
 
@@ -36,7 +36,7 @@ false positives and a shorter runtime. If the ROI is too large for the detector,
 instead of resizing, so that small, distant covers are not lost.
 
 ![Road ROI on a sample panorama](docs/figures/panorama_roi.jpg)
-*Sample panorama, Detroit 2025. Red boxes: covers marked by hand for illustration.*
+*Sample panorama, Detroit 2025. Red boxes: covers marked by hand for illustration (a few missed).*
 
 IPM of the ROI (see [Terms](#8-terms)) is optional. Compare detection on the raw ROI and
 on the IPM view; YOLO perspective and shear augmentations may make it unnecessary.
@@ -114,7 +114,7 @@ Adds two confidence scores to each cover:
 - **Straight lines:** utility lines mostly run straight. Fit lines through the covers of
   a small area (multi-model fitting, sequential RANSAC for example). A cover on a line
   with others gets a higher score. This is the weakest assumption in the system: it may
-  add noise instead of clarity.
+  add noise instead of clarity. (NOTE: if used, this step can be moved after the classification, to avoid trying to place different covers on the same straight line).
 - **Years seen:** from the known objects database. A cover seen at the same place in
   several years gets a higher score.
 
@@ -156,9 +156,7 @@ flowchart LR
     L -.-> R[Retrain detector<br/>and classifier]
 ```
 
-The only training part inside the running system. Low confidence detections and
-"unknown" covers go to a labeling queue (human or VLM). New labels retrain the detector
-and the classifier.
+Low confidence detections and "unknown" covers go to a labeling queue (human or VLM). New labels retrain the detector and the classifier.
 
 ## 2. Building the models: labeling and training
 
@@ -208,7 +206,7 @@ Done per module, after the first iteration on real data. Not in the current scop
 - **NMS IoU:** default, unless a problem shows up. Covers are far apart.
 - **Tile size and input resolution:** depend on the data.
 - **Deduplication radius, line tolerance:** may follow construction standards.
-- **Outlier threshold:** start with defaults.
+- **Outlier threshold:** start with defaults (outlier: value < Q1 - 1.5 * IQR | value > Q3 + 1.5 * IQR, IQR is q3 - q1)
 
 ## 4. Evaluation
 
