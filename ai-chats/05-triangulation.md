@@ -95,3 +95,36 @@ Geometry-based matching ignores all of this. It only uses where the detection is
 ### Bottom line
 
 A moving camera doesn't make the Kalman filter more useful for the cover. Ego-motion is known, and handling it is just the prediction step. A single drive does make sequential predict-and-gate matching the natural design, with an optional appearance check in the IPM view. If you want a Kalman filter anywhere, put it on the camera path within a drive.
+
+## User
+
+So the best triangulation approach is to predict the position of the cover in the next frame, and of it found, use the same calculation to reduce uncertainty?
+
+## Assistant
+
+Almost. Two corrections: prediction is for matching, not for computing the location, and "the same calculation" should mean combining all views in one weighted solve, not averaging repeated single-view estimates.
+
+### The loop (along one drive)
+
+1. **Start:** first view of a cover, single-view estimate (bearing + distance from the angle below the horizon), with its uncertainty.
+2. **Predict:** project the current estimate into the next panorama: expected bearing and angle below the horizon, with an uncertainty range.
+3. **Match:** accept a detection only inside that range. If several fall inside, take the nearest (covers are sparse).
+4. **Update:** add the new view to the estimate. The uncertainty shrinks, so the next prediction is tighter. This step is Kalman-like, and that's fine: for a static cover it is the same as solving all views so far together.
+5. **Not found:** keep predicting for one or two more panoramas (occlusion, missed detection, cover under the car), optionally with a second look at a lower threshold. Then close the track.
+6. **Final solve:** when the track is closed, solve once more over all its views, with a robust loss to drop any view that was matched wrongly. This is the reported location.
+
+### What "combine" means
+
+Each view gives two measurements with different errors:
+
+- **Bearing:** error across the line of sight, small and fairly constant.
+- **Distance from the angle below the horizon:** error along the line of sight, which grows fast with distance (camera height and flat ground errors).
+
+So each view's uncertainty is a long, thin ellipse pointing at the camera. The solve weights every measurement by its own error. Near views dominate the distance, and views from different angles fix each other's long axis. Plain averaging of single-view positions would let the far, unreliable views pull the result.
+
+### Limits to state
+
+- **Shared error doesn't average out.** Errors common to the whole drive (GPS offset, heading bias, camera height) stay. More views reduce random error only, so there's a floor on accuracy.
+- **Covers along the driving line** get little help from bearings. Their position along the road comes mostly from the nearest view's distance.
+- **Covers seen once** keep the single-view estimate, with lower confidence.
+- **Across drives or years,** don't chain predictions. Match finished per-drive covers in world coordinates (the KD-tree in module 4), then merge them.
